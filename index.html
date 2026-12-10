@@ -17,12 +17,14 @@
      legacy fallback, so spending coins can never resurrect an older save).
    - Dual-write Bridge storage + localStorage; restore works from either.
    - Interstitial: first call fires immediately, then max once per 60s;
-     calls made before Bridge is ready are queued and fired on ready. */
+     calls made before Bridge is ready are queued and fired on ready.
+     Natural breaks: level complete, every 3rd fall/respawn, and returning
+     to the menu from pause after collecting a gift (all share the cap). */
 (function () {
   var KEY = "santas_gift_obby_save_v1";
   var pg = { ready: false, failed: false, language: "en", audioEnabled: true, paused: false,
              saved: null, _readySent: false, _wantReady: false,
-             _pendingSave: false, _pendingAd: null, _lastAdAt: 0, _seq: 0 };
+             _pendingSave: false, _pendingAd: null, _lastAdAt: 0, _seq: 0, _adShowing: false };
   function emit(name, val) { try { window.dispatchEvent(new CustomEvent(name, { detail: val })); } catch (e) {} }
   function normSave(v) {
     if (v == null) return null;
@@ -104,14 +106,21 @@
   };
   pg.interstitial = function (placement) {
     var now = Date.now();
-    if (pg._lastAdAt && now - pg._lastAdAt < 60000) return; /* cap: 1 per 60s, first is immediate */
+    if (pg._adShowing || pg._pendingAd) return false; /* never stack/queue a second ad */
+    if (pg._lastAdAt && now - pg._lastAdAt < 60000) return false; /* cap: 1 per 60s, first is immediate */
     if (pg.ready && window.bridge && bridge.advertisement &&
         bridge.advertisement.isInterstitialSupported !== false) {
       pg._lastAdAt = now;
-      try { bridge.advertisement.showInterstitial(placement); } catch (e) {}
+      pg._adShowing = true;
+      /* safety: if no closed/failed event ever arrives, do not block ads forever */
+      setTimeout(function () { pg._adShowing = false; }, 120000);
+      try { bridge.advertisement.showInterstitial(placement); } catch (e) { pg._adShowing = false; return false; }
+      return true;
     } else if (!pg.ready) {
       pg._pendingAd = placement || "interstitial"; /* fire as soon as Bridge is up */
+      return true;
     }
+    return false;
   };
   pg.message = function (m) {
     if (pg.ready && window.bridge && bridge.platform) {
@@ -146,7 +155,15 @@
         try { pg.language = bridge.platform.language || "en"; } catch (e) {}
         try { pg.audioEnabled = bridge.platform.isAudioEnabled !== false; } catch (e) {}
         try { bridge.platform.on(bridge.EVENT_NAME.AUDIO_STATE_CHANGED, function (on) { pg.audioEnabled = !!on; emit("pg-audio", !!on); }); } catch (e) {}
-        try { bridge.platform.on(bridge.EVENT_NAME.PAUSE_STATE_CHANGED, function (p) { pg.paused = !!p; emit("pg-pause", !!p); }); } catch (e) {}
+        try { bridge.platform.on(bridge.EVENT_NAME.PAUSE_STATE_CHANGED, function (p) { pg.paused = !!p; if (!p) pg._adShowing = false; emit("pg-pause", !!p); }); } catch (e) {}
+        try {
+          if (bridge.advertisement && bridge.advertisement.on && bridge.EVENT_NAME.INTERSTITIAL_STATE_CHANGED) {
+            bridge.advertisement.on(bridge.EVENT_NAME.INTERSTITIAL_STATE_CHANGED, function (st) {
+              if (st === "closed" || st === "failed") { pg._adShowing = false; pg.paused = false; emit("pg-pause", false); }
+              else if (st === "opened") { pg.paused = true; emit("pg-pause", true); }
+            });
+          }
+        } catch (e) {}
         try { bridge.setGameLoadingProgress(90); } catch (e) {}
         try {
           if (bridge.advertisement && bridge.advertisement.setMinimumDelayBetweenInterstitial)
@@ -468,6 +485,13 @@ var player = { x:0, z:0, h:0, vx:0, vz:0, vh:0, face:0.7, grounded:false, ground
 var cam = { x:0, z:0, h:0 };
 var run = { gifts:0, time:0, falls:0, checkpoint:null, cpIndex:-1 };
 var particles = [], snowflakes = [], confetti = [];
+var fallsSinceAd = 0; /* session counter: interstitial after every 3rd fall */
+function breakAd(placement){
+  try {
+    if (window.PG && PG.interstitial(placement)) { fallsSinceAd = 0; return true; }
+  } catch (e) {}
+  return false; /* capped/showing: counter kept, next break retries */
+}
 var elapsed = 0, hintTimer = 0;
 for (var si=0; si<130; si++) snowflakes.push({x:Math.random(), y:Math.random(), r:1+Math.random()*2.6, sp:0.02+Math.random()*0.05, ph:Math.random()*6.28});
 
@@ -669,6 +693,8 @@ function updatePhysics(dt){
     showHint("❄ Oops! +3s — back to checkpoint");
     respawn(false);
     cam.x = player.x; cam.z = player.z; cam.h = player.h;
+    fallsSinceAd++;
+    if (fallsSinceAd >= 3) breakAd("fall_respawn");
   }
   /* sleigh finish */
   var s = level.sleigh;
@@ -1097,9 +1123,11 @@ function startLevel(i){
 function pauseGame(){ if (state !== "play") return; state = "pause"; saveProgress(); showScreen("pause"); }
 function resumeGame(){ if (state !== "pause") return; state = "play"; showScreen("play"); }
 function goMenu(){
+  var fromPause = state === "pause", giftsBefore = run.gifts;
   saveProgress();
   state = "menu"; loadLevel(Math.min(levelIdx, progress.unlocked-1));
   buildMenu(); showScreen("menu");
+  if (fromPause && giftsBefore >= 1) breakAd("return_to_menu");
 }
 function winLevel(){
   if (state !== "play") return;
@@ -1135,7 +1163,7 @@ function winLevel(){
     try { ytgame.engagement.sendScore({ value: progress.totalGifts }); } catch (e) {}
   }
   /* interstitial at every level-complete break incl. Level 1 (PG layer caps 1/60s) */
-  try { window.PG && PG.interstitial("level_completed"); } catch (e) {}
+  breakAd("level_completed");
 }
 $("playBtn").addEventListener("click", function(){ sndClick(); startLevel(Math.min(progress.unlocked-1, 2)); });
 $("pauseBtn").addEventListener("click", function(){ sndClick(); pauseGame(); });
