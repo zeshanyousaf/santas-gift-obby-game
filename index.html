@@ -7,22 +7,45 @@
 <script src="https://bridge.playgama.com/v2/stable/playgama-bridge.js"></script>
 <script>
 /* Playgama Bridge integration (official Plain JS API, wiki.playgama.com).
-   Safe no-op when Bridge is absent/blocked: game still plays in a plain browser. */
+   Safe no-op when Bridge is absent/blocked: game still plays in a plain browser.
+   QA hardening 2026-12-11:
+   - Bridge init is never abandoned: if initialize() is slow, the game boots
+     after a short wait, but when Bridge finally comes up we still fetch the
+     saved progress, merge it, flush queued saves/ads and emit
+     "pg-save-loaded" so the game can re-render restored progress visibly.
+   - Saves are timestamped; merge picks the NEWEST save (richness only as a
+     legacy fallback, so spending coins can never resurrect an older save).
+   - Dual-write Bridge storage + localStorage; restore works from either.
+   - Interstitial: first call fires immediately, then max once per 60s;
+     calls made before Bridge is ready are queued and fired on ready. */
 (function () {
   var KEY = "santas_gift_obby_save_v1";
   var pg = { ready: false, failed: false, language: "en", audioEnabled: true, paused: false,
-             saved: null, _readySent: false, _wantReady: false };
+             saved: null, _readySent: false, _wantReady: false,
+             _pendingSave: false, _pendingAd: null, _lastAdAt: 0, _seq: 0 };
   function emit(name, val) { try { window.dispatchEvent(new CustomEvent(name, { detail: val })); } catch (e) {} }
-  /* Dual-write persistence (Playgama QA fix): every save goes to BOTH
-     Bridge storage AND localStorage; load merges both, richer wins.
-     Bridge get() may return a string, a parsed object, or [value]. */
   function normSave(v) {
     if (v == null) return null;
     if (Array.isArray(v)) v = v[0];
     if (v == null) return null;
-    if (typeof v === "string") return v === "" ? null : v;
-    try { return JSON.stringify(v); } catch (e) { return null; }
+    if (typeof v === "object") {
+      if (typeof v[KEY] !== "undefined") v = v[KEY];
+      else {
+        var ks = Object.keys(v);
+        if (ks.length === 1 && typeof v[ks[0]] === "string") v = v[ks[0]];
+      }
+      if (v == null) return null;
+      if (typeof v !== "string") { try { return JSON.stringify(v); } catch (e) { return null; } }
+    }
+    if (typeof v === "string") {
+      if (v === "") return null;
+      /* unwrap double-encoded JSON */
+      try { var p = JSON.parse(v); if (typeof p === "string" && p) return normSave(p); } catch (e) {}
+      return v;
+    }
+    return null;
   }
+  function parseSave(s) { try { var o = JSON.parse(s); return (o && typeof o === "object") ? o : null; } catch (e) { return null; } }
   function saveRichness(s) {
     if (!s) return -1;
     var score = s.length / 100000;
@@ -40,19 +63,38 @@
     a = normSave(a); b = normSave(b);
     if (!a) return b;
     if (!b) return a;
+    if (a === b) return a;
+    var oa = parseSave(a), ob = parseSave(b);
+    var ta = oa && typeof oa._ts === "number" ? oa._ts : 0;
+    var tb = ob && typeof ob._ts === "number" ? ob._ts : 0;
+    if (ta || tb) {
+      if (tb !== ta) return tb > ta ? b : a;
+      var sa = oa && typeof oa._seq === "number" ? oa._seq : 0;
+      var sb = ob && typeof ob._seq === "number" ? ob._seq : 0;
+      if (sb !== sa) return sb > sa ? b : a;
+    }
     return saveRichness(b) > saveRichness(a) ? b : a;
   }
   pg._normSave = normSave; pg._pickSave = pickSave;
+  function bridgeSet(data) {
+    if (!(pg.ready && window.bridge && bridge.storage)) { pg._pendingSave = true; return; }
+    try {
+      var p = bridge.storage.set([KEY], [data]);
+      if (p && p.catch) p.catch(function () {
+        setTimeout(function () {
+          try { var q = bridge.storage.set([KEY], [data]); if (q && q.catch) q.catch(function () {}); } catch (e) {}
+        }, 1000);
+      });
+    } catch (e) { pg._pendingSave = true; }
+  }
   pg.save = function (data) {
     data = normSave(data);
     if (data == null) return;
+    var o = parseSave(data);
+    if (o) { o._ts = Date.now(); o._seq = ++pg._seq; try { data = JSON.stringify(o); } catch (e) {} }
     pg.saved = data;
     try { localStorage.setItem(KEY, data); } catch (e) {}
-    if (pg.ready && window.bridge && bridge.storage) {
-      try { bridge.storage.set([KEY], [data]).catch(function () {}); } catch (e) {}
-    } else {
-      pg._pendingSave = true;
-    }
+    bridgeSet(data);
   };
   pg.load = function () {
     var local = null;
@@ -61,8 +103,14 @@
     return pg.saved;
   };
   pg.interstitial = function (placement) {
-    if (pg.ready && window.bridge && bridge.advertisement && bridge.advertisement.isInterstitialSupported) {
+    var now = Date.now();
+    if (pg._lastAdAt && now - pg._lastAdAt < 60000) return; /* cap: 1 per 60s, first is immediate */
+    if (pg.ready && window.bridge && bridge.advertisement &&
+        bridge.advertisement.isInterstitialSupported !== false) {
+      pg._lastAdAt = now;
       try { bridge.advertisement.showInterstitial(placement); } catch (e) {}
+    } else if (!pg.ready) {
+      pg._pendingAd = placement || "interstitial"; /* fire as soon as Bridge is up */
     }
   };
   pg.message = function (m) {
@@ -79,41 +127,65 @@
     }
   };
   window.PG = pg;
+  /* flush on tab hide/close so a QA reload right after earning progress
+     cannot lose an in-flight save */
+  function flush() {
+    if (!pg.saved) return;
+    try { localStorage.setItem(KEY, pg.saved); } catch (e) {}
+    if (pg.ready) bridgeSet(pg.saved); else pg._pendingSave = true;
+  }
+  try {
+    window.addEventListener("pagehide", flush);
+    document.addEventListener("visibilitychange", function () { if (document.hidden) flush(); });
+  } catch (e) {}
   if (window.bridge && typeof bridge.initialize === "function") {
-    pg.initPromise = Promise.race([
-      bridge.initialize(),
-      new Promise(function (res, rej) { setTimeout(function () { rej(new Error("bridge timeout")); }, 5000); })
-    ]).then(function () {
-      pg.ready = true;
-      try { pg.language = bridge.platform.language || "en"; } catch (e) {}
-      try { pg.audioEnabled = bridge.platform.isAudioEnabled !== false; } catch (e) {}
-      try { bridge.platform.on(bridge.EVENT_NAME.AUDIO_STATE_CHANGED, function (on) { pg.audioEnabled = !!on; emit("pg-audio", !!on); }); } catch (e) {}
-      try { bridge.platform.on(bridge.EVENT_NAME.PAUSE_STATE_CHANGED, function (p) { pg.paused = !!p; emit("pg-pause", !!p); }); } catch (e) {}
-      try { bridge.setGameLoadingProgress(90); } catch (e) {}
-      return Promise.resolve()
-        .then(function () { return bridge.storage.get([KEY]); })
-        .then(function (d) {
+    var initFlow = Promise.resolve()
+      .then(function () { return bridge.initialize(); })
+      .then(function () {
+        pg.ready = true;
+        try { pg.language = bridge.platform.language || "en"; } catch (e) {}
+        try { pg.audioEnabled = bridge.platform.isAudioEnabled !== false; } catch (e) {}
+        try { bridge.platform.on(bridge.EVENT_NAME.AUDIO_STATE_CHANGED, function (on) { pg.audioEnabled = !!on; emit("pg-audio", !!on); }); } catch (e) {}
+        try { bridge.platform.on(bridge.EVENT_NAME.PAUSE_STATE_CHANGED, function (p) { pg.paused = !!p; emit("pg-pause", !!p); }); } catch (e) {}
+        try { bridge.setGameLoadingProgress(90); } catch (e) {}
+        try {
+          if (bridge.advertisement && bridge.advertisement.setMinimumDelayBetweenInterstitial)
+            bridge.advertisement.setMinimumDelayBetweenInterstitial(0);
+        } catch (e) {}
+        var getSave = function () { return bridge.storage.get([KEY]); };
+        return Promise.resolve().then(getSave).catch(function () {
+          return new Promise(function (res) { setTimeout(res, 800); }).then(getSave);
+        }).then(function (d) {
           var local = null;
           try { local = localStorage.getItem(KEY); } catch (e) {}
           var merged = pickSave(pickSave(d, local), pg.saved);
           pg.saved = merged;
           if (merged != null) {
             try { localStorage.setItem(KEY, merged); } catch (e) {}
-            if (merged !== normSave(d) || pg._pendingSave) {
-              try { bridge.storage.set([KEY], [merged]).catch(function () {}); } catch (e) {}
-            }
+            if (merged !== normSave(d) || pg._pendingSave) bridgeSet(merged);
           }
           pg._pendingSave = false;
-        })
-        .catch(function () {})
-        .then(function () { if (pg._wantReady) pg.gameReady(); });
-    }).catch(function () { pg.failed = true; });
+          emit("pg-save-loaded", merged);
+        }).catch(function () { emit("pg-save-loaded", pg.load()); });
+      })
+      .then(function () {
+        if (pg._wantReady) pg.gameReady();
+        if (pg._pendingAd) { var ad = pg._pendingAd; pg._pendingAd = null; pg._lastAdAt = 0; pg.interstitial(ad); }
+      })
+      .catch(function () { pg.failed = true; });
+    /* boot wait: up to 4s for Bridge+save, then start anyway; initFlow keeps
+       running in the background and pg-save-loaded re-applies progress */
+    pg.initPromise = Promise.race([
+      initFlow,
+      new Promise(function (res) { setTimeout(res, 4000); })
+    ]);
   } else {
     pg.failed = true;
     pg.initPromise = Promise.resolve();
   }
 })();
 </script>
+
 <script src="https://www.youtube.com/game_api/v1"></script>
 <style>
   * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
@@ -572,6 +644,9 @@ function updatePhysics(dt){
     var bob = Math.sin(elapsed*2.4 + g.x) * 0.12;
     if (Math.hypot(player.x-g.x, player.z-g.z) < 0.95 && Math.abs((player.h+0.9) - (g.h+bob)) < 1.25){
       g.got = true; run.gifts++; sndCollect();
+      progress.gifts[levelIdx] = Math.max(progress.gifts[levelIdx], run.gifts);
+      progress.totalGifts = progress.gifts.reduce(function(a,b){ return a+b; }, 0);
+      saveProgress();
       burst(g.x, g.z, g.h + 0.3, "#ffd94d", 18);
       burst(g.x, g.z, g.h + 0.3, GIFT_COLORS[g.c][0], 10);
       updateHUD();
@@ -582,6 +657,7 @@ function updatePhysics(dt){
     if (!c.lit && Math.hypot(player.x-c.x, player.z-c.z) < 1.5 && Math.abs(player.h - c.h) < 1.6){
       c.lit = true; run.cpIndex = i;
       run.checkpoint = {x:c.x, z:c.z, h:c.h};
+      saveProgress();
       sndCheckpoint(); burst(c.x, c.z, c.h + 0.6, "#7be495", 22);
       showHint("✅ Checkpoint!");
     }
@@ -1018,9 +1094,10 @@ function startLevel(i){
   state = "play"; showScreen("play");
   showHint(level.hint, 4);
 }
-function pauseGame(){ if (state !== "play") return; state = "pause"; showScreen("pause"); }
+function pauseGame(){ if (state !== "play") return; state = "pause"; saveProgress(); showScreen("pause"); }
 function resumeGame(){ if (state !== "pause") return; state = "play"; showScreen("play"); }
 function goMenu(){
+  saveProgress();
   state = "menu"; loadLevel(Math.min(levelIdx, progress.unlocked-1));
   buildMenu(); showScreen("menu");
 }
@@ -1057,8 +1134,8 @@ function winLevel(){
   if (typeof ytgame !== "undefined" && ytgame.IN_PLAYABLES_ENV) {
     try { ytgame.engagement.sendScore({ value: progress.totalGifts }); } catch (e) {}
   }
-  /* interstitial only at this natural break, never on first level */
-  if (levelIdx >= 1) { try { window.PG && PG.interstitial("level_completed"); } catch (e) {} }
+  /* interstitial at every level-complete break incl. Level 1 (PG layer caps 1/60s) */
+  try { window.PG && PG.interstitial("level_completed"); } catch (e) {}
 }
 $("playBtn").addEventListener("click", function(){ sndClick(); startLevel(Math.min(progress.unlocked-1, 2)); });
 $("pauseBtn").addEventListener("click", function(){ sndClick(); pauseGame(); });
@@ -1156,6 +1233,8 @@ if (typeof ytgame !== "undefined" && ytgame.IN_PLAYABLES_ENV){
   } catch (e) {}
 }
 window.addEventListener("pg-audio", function(e){ systemMuted = !e.detail; updateHUD(); });
+window.addEventListener("pg-save-loaded", function(e){ try { applySave(e.detail); buildMenu(); updateHUD(); } catch (err) {} });
+window.addEventListener("pagehide", function(){ try { saveProgress(); } catch (err) {} });
 window.addEventListener("pg-pause", function(){ lastT = 0; });
 if (window.PG && PG.initPromise) PG.initPromise.then(boot, boot);
 else boot();
